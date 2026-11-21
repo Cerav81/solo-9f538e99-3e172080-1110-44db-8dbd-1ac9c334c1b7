@@ -215,6 +215,30 @@ class Model:
         k = _rotate(k, cos, sin)
         return q, k, v
 
+    def kv_rows(self, tokens: np.ndarray, positions: np.ndarray) -> KV:
+        """Compute only cached K/V rows for ``tokens`` at absolute ``positions``.
+
+        This follows exactly the same projection and rotary encoding as
+        :meth:`forward`, but deliberately skips the attention, residual/MLP and
+        logits stages.  It is used to rebuild the cache of a paused session's
+        blocks that were reclaimed while the session was paused; the caller
+        supplies the tokens' original absolute positions.
+        """
+        tokens = np.asarray(tokens, dtype=np.int64)
+        positions = np.asarray(positions, dtype=np.int64)
+        if tokens.ndim != 1 or positions.ndim != 1:
+            raise ValueError("tokens and positions must be one-dimensional")
+        if tokens.shape != positions.shape:
+            raise ValueError("tokens and positions must have the same length")
+        if tokens.size == 0:
+            return empty_kv(self.cfg.n_heads, self.cfg.d_head)
+        if np.any(tokens < 0) or np.any(tokens >= self.cfg.vocab_size):
+            raise ValueError("token id out of range")
+        if positions.size > 1 and np.any(positions[1:] <= positions[:-1]):
+            raise ValueError("KV positions must be strictly increasing")
+        _, k, v = self._qkv(tokens, positions)
+        return KV(k=k, v=v, positions=positions)
+
     def forward(
         self, tokens: np.ndarray, memory: KV | None = None
     ) -> tuple[np.ndarray, KV]:

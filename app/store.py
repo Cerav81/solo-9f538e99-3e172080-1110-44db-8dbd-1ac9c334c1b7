@@ -6,9 +6,18 @@ references into blocks together with how many positions of each block it uses.
 Blocks are append-only and immutable once written, which is what lets a fork
 point at its parent's blocks without copying any tensor data.
 
+A session can be *paused*: it keeps its id and token sequence but drops all of
+its block references, so blocks nobody else references are reclaimed for other
+sessions.  Resuming the same id re-attaches the blocks that still exist (their
+stored rows are reused verbatim) and recomputes K/V rows only for the blocks
+that were reclaimed, at their original absolute positions.  Attention and
+logits are not computed while restoring the cache.
+
 All mutating operations take a single re-entrant lock.  Every call is therefore
 applied atomically, and concurrent fork/append/delete calls are equivalent to
-some serial ordering of those same calls.
+some serial ordering of those same calls.  A resume does its potentially
+expensive K/V recomputation *outside* the lock, then commits under the lock,
+so other sessions can keep appending or deleting while a resume is in flight.
 """
 
 from __future__ import annotations
@@ -27,20 +36,62 @@ class SessionNotFound(KeyError):
 
 
 class InsufficientBlocks(Exception):
-    """Raised when an append cannot be satisfied within the block budget."""
+    """Raised when an append or resume cannot be satisfied within the budget."""
 
-    def __init__(self, required: int, available: int, max_blocks: int) -> None:
+    def __init__(
+        self,
+        required: int,
+        available: int,
+        max_blocks: int,
+        action: str = "append",
+    ) -> None:
         super().__init__(
-            f"append needs {required} new block(s), only {available} of "
+            f"{action} needs {required} new block(s), only {available} of "
             f"{max_blocks} are free"
         )
         self.required = required
         self.available = available
         self.max_blocks = max_blocks
+        self.action = action
 
 
 class InvalidRequest(ValueError):
     """Raised for requests that are well-formed but semantically invalid."""
+
+
+class SessionPaused(Exception):
+    """Raised when appending to or forking a paused session.
+
+    A paused session keeps its id and tokens but holds no block references, so
+    it must be resumed before it can grow or be forked.
+    """
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(f"session {session_id} is paused; resume it first")
+        self.session_id = session_id
+
+
+class SessionNotPaused(Exception):
+    """Raised when resuming an active or unknown paused state."""
+
+    def __init__(self, session_id: str, reason: str) -> None:
+        super().__init__(f"cannot resume session {session_id}: {reason}")
+        self.session_id = session_id
+        self.reason = reason
+
+
+class ResumeConflict(Exception):
+    """Raised when a resume cannot be committed against the current state.
+
+    The session is left untouched and no blocks are allocated.  The request may
+    be retried; a later attempt may find the reclaimed blocks missing and
+    recompute them, or may find enough free blocks.
+    """
+
+    def __init__(self, session_id: str, reason: str) -> None:
+        super().__init__(f"cannot resume session {session_id}: {reason}")
+        self.session_id = session_id
+        self.reason = reason
 
 
 @dataclass
@@ -62,11 +113,27 @@ class BlockRef:
 
 
 @dataclass
+class PauseState:
+    """What a paused session remembers so it can be resumed in place.
+
+    ``blocks`` is the session's block map as it was immediately before the
+    pause.  The original block ids let a resume re-attach any run that is still
+    alive and recompute only the runs that were reclaimed, at the same absolute
+    positions.
+    """
+
+    generation: int
+    blocks: list[BlockRef]
+
+
+@dataclass
 class Session:
     id: str
     tokens: list[int]
     blocks: list[BlockRef] = field(default_factory=list)
     length: int = 0
+    paused: bool = False
+    pause: PauseState | None = None
 
 
 @dataclass
@@ -94,6 +161,24 @@ class DeleteResult:
     blocks_used: int
 
 
+@dataclass
+class PauseResult:
+    session_id: str
+    length: int
+    blocks_released: int
+    blocks_freed: int
+
+
+@dataclass
+class ResumeResult:
+    session_id: str
+    length: int
+    reused_blocks: int
+    recomputed_blocks: int
+    blocks_allocated: int
+    positions_recomputed: int
+
+
 class BlockStore:
     """Owns all model K/V blocks and visible session metadata."""
 
@@ -114,6 +199,10 @@ class BlockStore:
         self._blocks: dict[int, _Block] = {}
         self._sessions: dict[str, Session] = {}
         self._next_block_id = 0
+        # Bumped on every pause.  A resume carries the generation it observed,
+        # so a restart (or a concurrent second resume) can never commit against
+        # a pause it does not own.
+        self._pause_generation = 0
 
     # ------------------------------------------------------------------ reads
 
@@ -154,6 +243,14 @@ class BlockStore:
                 }
                 for ref in sess.blocks
             ]
+            if sess.paused:
+                info["pause"] = {
+                    "generation": sess.pause.generation,
+                    "blocks": [
+                        {"block_id": ref.block_id, "used": ref.used}
+                        for ref in sess.pause.blocks
+                    ],
+                }
             if include_tokens:
                 info["tokens"] = list(sess.tokens)
             return info
@@ -187,11 +284,15 @@ class BlockStore:
         self._validate_tokens(tokens)
         with self._lock:
             sess = self._get_locked(session_id)
+            if sess.paused:
+                raise SessionPaused(session_id)
             return self._append_locked(sess, tokens)
 
     def fork(self, session_id: str, prefix_length: int) -> ForkResult:
         with self._lock:
             parent = self._get_locked(session_id)
+            if parent.paused:
+                raise SessionPaused(session_id)
             if prefix_length < 0 or prefix_length > parent.length:
                 raise InvalidRequest(
                     f"prefix_length must be between 0 and {parent.length}"
@@ -227,6 +328,8 @@ class BlockStore:
     def delete(self, session_id: str) -> DeleteResult:
         with self._lock:
             sess = self._get_locked(session_id)
+            # Deleting a paused session is allowed: it owns no blocks, so only
+            # its id and token sequence disappear.
             del self._sessions[session_id]
             freed = 0
             for ref in sess.blocks:
@@ -241,7 +344,195 @@ class BlockStore:
                 blocks_used=len(self._blocks),
             )
 
+    def pause(self, session_id: str) -> PauseResult:
+        """Release a session's block references, keeping its id and tokens.
+
+        Only blocks that no other session references are actually reclaimed;
+        shared blocks stay alive for their other owners.  The session records
+        its pre-pause block map so :meth:`resume` can put it back together.
+        Pausing an already paused session is a no-op (and cannot be resumed
+        twice).
+        """
+        with self._lock:
+            sess = self._get_locked(session_id)
+            if sess.paused:
+                return PauseResult(
+                    session_id=session_id,
+                    length=sess.length,
+                    blocks_released=0,
+                    blocks_freed=0,
+                )
+
+            self._pause_generation += 1
+            old_refs = list(sess.blocks)
+            freed = self._release_refs_locked(old_refs)
+            sess.pause = PauseState(generation=self._pause_generation, blocks=old_refs)
+            sess.blocks = []
+            sess.paused = True
+            return PauseResult(
+                session_id=session_id,
+                length=sess.length,
+                blocks_released=len(old_refs),
+                blocks_freed=freed,
+            )
+
+    def resume(self, session_id: str) -> ResumeResult:
+        """Re-attach a paused session's blocks, recomputing reclaimed ones.
+
+        The plan and any K/V recomputation happen outside the lock, so other
+        sessions can append or delete concurrently.  The plan is then committed
+        under the lock, but only if the pause is still the one we observed and
+        every block the plan intends to *reuse* still exists with the expected
+        content.  Otherwise :class:`ResumeConflict` is raised and nothing is
+        changed; the caller may retry.  A session deleted while a resume was in
+        flight is not recreated.
+        """
+        with self._lock:
+            sess = self._get_locked(session_id)
+            if not sess.paused or sess.pause is None:
+                raise SessionNotPaused(session_id, "session is not paused")
+            generation = sess.pause.generation
+            paused_blocks = list(sess.pause.blocks)
+            tokens = list(sess.tokens)
+            length = sess.length
+            # A run survives only if its block still exists and still holds the
+            # rows the paused session needs.  Surviving blocks are immutable for
+            # those rows (a block is only ever extended in place by an exclusive
+            # owner, and the pause removed this session's reference), so reusing
+            # their rows is exact.
+            reusable_ids = {
+                ref.block_id
+                for ref in paused_blocks
+                if ref.block_id in self._blocks
+                and self._blocks[ref.block_id].written >= ref.used
+            }
+
+        # Recompute K/V only for the runs that are gone.  These rows are
+        # self-contained: a token's K/V depends only on the token and its
+        # absolute position.  This deliberately skips attention and logits, and
+        # runs outside the lock so other sessions can keep working.
+        rebuild: dict[int, KV] = {}  # start position -> fresh rows
+        pos = 0
+        for ref in paused_blocks:
+            start, end = pos, pos + ref.used
+            if ref.block_id not in reusable_ids:
+                rebuild[start] = self._model.kv_rows(
+                    np.asarray(tokens[start:end], dtype=np.int64),
+                    np.arange(start, end, dtype=np.int64),
+                )
+            pos = end
+
+        with self._lock:
+            sess = self._get_locked(session_id)
+            if not sess.paused or sess.pause is None:
+                raise ResumeConflict(session_id, "session is no longer paused")
+            if sess.pause.generation != generation:
+                raise ResumeConflict(session_id, "pause state changed during resume")
+            if sess.length != length or sess.tokens != tokens:
+                raise ResumeConflict(session_id, "session changed during resume")
+
+            # Re-verify every block we planned to reuse.  If one was reclaimed
+            # while we were computing, the plan is stale; fail without
+            # allocating anything so the caller can retry (the retry will
+            # recompute that run from the session's tokens).  The stored rows
+            # must also still describe the absolute positions they did before
+            # the pause.
+            pos = 0
+            for ref in paused_blocks:
+                start, end = pos, pos + ref.used
+                pos = end
+                if ref.block_id not in reusable_ids:
+                    continue
+                block = self._blocks.get(ref.block_id)
+                if (
+                    block is None
+                    or block.written < ref.used
+                    or not np.array_equal(
+                        block.positions[: ref.used],
+                        np.arange(start, end, dtype=np.int64),
+                    )
+                ):
+                    raise ResumeConflict(
+                        session_id,
+                        "a reused block was reclaimed or changed during resume; retry",
+                    )
+
+            needed = sum(
+                (ref.used + self._block_size - 1) // self._block_size
+                for ref in paused_blocks
+                if ref.block_id not in reusable_ids
+            )
+            available = self._max_blocks - len(self._blocks)
+            if needed > available:
+                raise InsufficientBlocks(needed, available, self._max_blocks, "resume")
+
+            # Commit.  Attach reused runs by bumping their refcounts and write
+            # rebuilt rows into fresh blocks.  Nothing before this point has
+            # mutated shared state, so a failure leaves no trace.
+            refs: list[BlockRef] = []
+            attached: list[int] = []  # blocks whose refcount we bumped
+            created: list[int] = []  # blocks allocated during this commit
+            recomputed_blocks = 0
+            reused_blocks = 0
+            positions_recomputed = 0
+            pos = 0
+            try:
+                for ref in paused_blocks:
+                    start, end = pos, pos + ref.used
+                    pos = end
+                    if ref.block_id in reusable_ids:
+                        self._blocks[ref.block_id].refs += 1
+                        attached.append(ref.block_id)
+                        refs.append(BlockRef(ref.block_id, ref.used))
+                        reused_blocks += 1
+                        continue
+                    rows = rebuild[start]
+                    offset = 0
+                    while offset < ref.used:
+                        take = min(self._block_size, ref.used - offset)
+                        block = self._new_block_locked()
+                        created.append(block.id)
+                        block.k[:take] = rows.k[offset : offset + take]
+                        block.v[:take] = rows.v[offset : offset + take]
+                        block.positions[:take] = rows.positions[offset : offset + take]
+                        block.written = take
+                        refs.append(BlockRef(block.id, take))
+                        offset += take
+                        recomputed_blocks += 1
+                    positions_recomputed += ref.used
+            except BaseException:
+                # Defensive: undo a half-built commit so the failure leaves the
+                # session untouched and no new blocks behind.
+                for block_id in created:
+                    self._blocks.pop(block_id, None)
+                for block_id in attached:
+                    self._blocks[block_id].refs -= 1
+                raise
+
+            sess.blocks = refs
+            sess.paused = False
+            sess.pause = None
+            return ResumeResult(
+                session_id=session_id,
+                length=sess.length,
+                reused_blocks=reused_blocks,
+                recomputed_blocks=recomputed_blocks,
+                blocks_allocated=needed,
+                positions_recomputed=positions_recomputed,
+            )
+
     # ---------------------------------------------------------------- private
+
+    def _release_refs_locked(self, refs: list[BlockRef]) -> int:
+        """Drop one reference to each block in ``refs``; return blocks freed."""
+        freed = 0
+        for ref in refs:
+            block = self._blocks[ref.block_id]
+            block.refs -= 1
+            if block.refs == 0:
+                del self._blocks[block.id]
+                freed += 1
+        return freed
 
     def _get_locked(self, session_id: str) -> Session:
         try:
@@ -367,6 +658,7 @@ class BlockStore:
         return {
             "session_id": sess.id,
             "length": sess.length,
+            "paused": sess.paused,
             "num_blocks": len(sess.blocks),
             "shared_blocks": sum(
                 1

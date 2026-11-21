@@ -11,6 +11,8 @@ Endpoint map (see ``/docs`` for the interactive version):
 ``GET  /sessions/{id}``       session details, block map and tokens
 ``POST /sessions/{id}/tokens`` append token ids, returns logits for the new ones
 ``POST /sessions/{id}/fork``  branch from a prefix of an existing session
+``POST /sessions/{id}/pause`` release the session's block references
+``POST /sessions/{id}/resume`` re-attach/recompute the paused session's cache
 ``DELETE /sessions/{id}``     drop a session and reclaim exclusive blocks
 ============================  ====================================================
 """
@@ -28,7 +30,10 @@ from .store import (
     BlockStore,
     InsufficientBlocks,
     InvalidRequest,
+    ResumeConflict,
     SessionNotFound,
+    SessionNotPaused,
+    SessionPaused,
 )
 
 
@@ -102,6 +107,26 @@ class DeleteResponse(BaseModel):
     session_id: str
     blocks_freed: int
     blocks_used_global: int
+
+
+class PauseResponse(BaseModel):
+    session_id: str
+    length: int
+    blocks_released: int
+    blocks_freed: int
+    used_blocks: int
+    free_blocks: int
+
+
+class ResumeResponse(BaseModel):
+    session_id: str
+    length: int
+    reused_blocks: int
+    recomputed_blocks: int
+    blocks_allocated: int
+    positions_recomputed: int
+    used_blocks: int
+    free_blocks: int
 
 
 class StatsResponse(BaseModel):
@@ -233,6 +258,13 @@ def create_app(
             result = store.append(session_id, body.tokens)
         except SessionNotFound:
             raise _error(404, "session_not_found", f"unknown session {session_id}") from None
+        except SessionPaused:
+            raise _error(
+                409,
+                "session_paused",
+                f"session {session_id} is paused; resume it before appending",
+                session_id=session_id,
+            ) from None
         except InvalidRequest as exc:
             raise _error(422, "invalid_token", str(exc)) from None
         except InsufficientBlocks as exc:
@@ -265,6 +297,13 @@ def create_app(
             result = store.fork(session_id, body.prefix_length)
         except SessionNotFound:
             raise _error(404, "session_not_found", f"unknown session {session_id}") from None
+        except SessionPaused:
+            raise _error(
+                409,
+                "session_paused",
+                f"session {session_id} is paused; resume it before forking",
+                session_id=session_id,
+            ) from None
         except InvalidRequest as exc:
             raise _error(422, "invalid_prefix", str(exc)) from None
         return {
@@ -273,6 +312,66 @@ def create_app(
             "length": result.length,
             "shared_blocks": result.shared_blocks,
             "blocks_allocated": 0,
+        }
+
+    @app.post(
+        "/sessions/{session_id}/pause",
+        response_model=PauseResponse,
+        tags=["sessions"],
+        summary="Pause a session: keep id and tokens, release its block refs",
+    )
+    def pause_session(session_id: str = Path(...)) -> dict:
+        try:
+            result = store.pause(session_id)
+        except SessionNotFound:
+            raise _error(404, "session_not_found", f"unknown session {session_id}") from None
+        occupancy = store.stats()
+        return {
+            "session_id": result.session_id,
+            "length": result.length,
+            "blocks_released": result.blocks_released,
+            "blocks_freed": result.blocks_freed,
+            "used_blocks": occupancy["used_blocks"],
+            "free_blocks": occupancy["free_blocks"],
+        }
+
+    @app.post(
+        "/sessions/{session_id}/resume",
+        response_model=ResumeResponse,
+        tags=["sessions"],
+        summary="Resume a paused session, reusing live blocks and recomputing lost ones",
+    )
+    def resume_session(session_id: str = Path(...)) -> dict:
+        try:
+            result = store.resume(session_id)
+        except SessionNotFound:
+            raise _error(404, "session_not_found", f"unknown session {session_id}") from None
+        except SessionNotPaused as exc:
+            raise _error(409, "not_paused", str(exc), session_id=session_id) from None
+        except ResumeConflict as exc:
+            raise _error(
+                409, "resume_conflict", str(exc), session_id=session_id, retryable=True
+            ) from None
+        except InsufficientBlocks as exc:
+            raise _error(
+                409,
+                "insufficient_blocks",
+                str(exc),
+                required_blocks=exc.required,
+                available_blocks=exc.available,
+                max_blocks=exc.max_blocks,
+                retryable=True,
+            ) from None
+        occupancy = store.stats()
+        return {
+            "session_id": result.session_id,
+            "length": result.length,
+            "reused_blocks": result.reused_blocks,
+            "recomputed_blocks": result.recomputed_blocks,
+            "blocks_allocated": result.blocks_allocated,
+            "positions_recomputed": result.positions_recomputed,
+            "used_blocks": occupancy["used_blocks"],
+            "free_blocks": occupancy["free_blocks"],
         }
 
     @app.delete(
